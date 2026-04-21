@@ -1,0 +1,1279 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Excite Clone - Gamepad Ready</title>
+  <style>
+    :root {
+      --bg: #87ceeb;
+      --ground: #c58b4e;
+      --dirt: #8a5a2b;
+      --hud: #111;
+      --hudText: #f4f4f4;
+      --accent: #ffcc00;
+      --danger: #ff4d4d;
+      --ok: #66ff99;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #111;
+      color: #f5f5f5;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+    }
+    .wrap {
+      width: min(1100px, 96vw);
+      display: grid;
+      grid-template-columns: 1fr 280px;
+      gap: 16px;
+      align-items: start;
+    }
+    canvas {
+      width: 100%;
+      height: auto;
+      border: 4px solid #2a2a2a;
+      background: var(--bg);
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      border-radius: 14px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.35);
+    }
+    .panel {
+      background: #1a1a1a;
+      border: 1px solid #2c2c2c;
+      border-radius: 14px;
+      padding: 14px;
+      line-height: 1.5;
+    }
+    .panel h1 {
+      font-size: 18px;
+      margin: 0 0 10px;
+    }
+    .panel h2 {
+      font-size: 14px;
+      margin: 16px 0 8px;
+      color: #ddd;
+    }
+    .panel p, .panel li {
+      font-size: 13px;
+      color: #ccc;
+    }
+    .panel code {
+      background: #2a2a2a;
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+    .status {
+      display: inline-block;
+      padding: 4px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      margin-top: 8px;
+    }
+    .ok { background: rgba(102,255,153,0.15); color: var(--ok); }
+    .bad { background: rgba(255,77,77,0.15); color: #ff9191; }
+    .small { font-size: 12px; color: #999; }
+    @media (max-width: 900px) {
+      .wrap { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="game" width="960" height="540" aria-label="Excite Bike Clone"></canvas>
+    <div class="panel">
+      <h1>Excite Clone</h1>
+      <p>NES風のモトクロスゲームです。WindowsのJoypadはブラウザの <code>Gamepad API</code> で読み取ります。</p>
+
+      <h2>操作</h2>
+      <ul>
+        <li><strong>Joypad</strong>: 左スティック / 十字キーで前後の体重移動</li>
+        <li><strong>A</strong>: ジャンプ（最大3段）</li>
+        <li><strong>X / RT / RB</strong>: アクセル</li>
+        <li><strong>B / LT</strong>: ブレーキ</li>
+        <li><strong>START</strong>: 開始 / リスタート</li>
+        <li><strong>キーボード予備</strong>: ← → 体重移動 / Z or ↑ アクセル / Space ジャンプ / X or ↓ ブレーキ / Enter 開始</li>
+      </ul>
+
+      <h2>目的</h2>
+      <p>ジャンプ台とAボタンのジャンプを使い分け、姿勢とオーバーヒートを管理しながらゴールしてください。空中では最大3段までジャンプできます。高く飛んで冷却材を取り、きれいに着地すると追加でHEATを冷却できます。転倒すると1秒のペナルティ後、その場から再開します。</p>
+
+      <h2>接続状態</h2>
+      <div id="padStatus" class="status bad">Joypad未検出</div>
+
+      <h2>注意</h2>
+      <p class="small">ブラウザによっては、ゲームパッドを一度ボタン操作してから認識されます。Xbox系パッドが最も安定しやすいです。</p>
+      <p class="small">音声はブラウザの制限により、最初のキー入力またはゲームパッド入力の後に有効になります。<code>M</code> キーでミュートできます。</p>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const padStatus = document.getElementById('padStatus');
+
+    const W = canvas.width;
+    const H = canvas.height;
+    const TRACK_LENGTH = 9800;
+    const SEGMENT = 20;
+    const TRACK_POINTS = Math.floor(TRACK_LENGTH / SEGMENT) + 2;
+    const BASE_Y = 390;
+
+    const keys = new Set();
+    let lastTime = 0;
+    let gameStarted = false;
+    let finished = false;
+    let finishTime = 0;
+    let cameraX = 0;
+    let connectedPad = null;
+    let bestTime = Number(localStorage.getItem('excite_clone_best') || 0);
+    let audioUnlocked = false;
+
+    const state = {
+      elapsed: 0,
+      rider: null,
+      rivals: [],
+      dust: [],
+      coolants: [],
+      landingBursts: [],
+      crowdOffset: 0,
+      trackFeatures: null,
+      audio: null,
+      muted: false
+    };
+
+    function makeTrack() {
+      const heights = new Array(TRACK_POINTS).fill(0);
+      const ramps = [
+        { start: 500, width: 180, height: 32 },
+        { start: 1080, width: 220, height: 45 },
+        { start: 1710, width: 150, height: 28 },
+        { start: 2320, width: 260, height: 60 },
+        { start: 3200, width: 180, height: 35 },
+        { start: 3980, width: 240, height: 52 },
+        { start: 4840, width: 180, height: 40 },
+        { start: 5480, width: 210, height: 65 },
+        { start: 6260, width: 260, height: 42 },
+        { start: 6980, width: 220, height: 58 },
+        { start: 7560, width: 180, height: 36 },
+        { start: 8120, width: 280, height: 70 },
+        { start: 8940, width: 220, height: 52 },
+        { start: 9440, width: 180, height: 44 }
+      ];
+      const rollers = [
+        { start: 1450, width: 340, height: 14, waves: 3 },
+        { start: 2760, width: 420, height: 11, waves: 4 },
+        { start: 5900, width: 360, height: 15, waves: 3 },
+        { start: 8650, width: 380, height: 13, waves: 4 }
+      ];
+      const plateaus = [
+        { start: 3520, width: 240, height: 26 },
+        { start: 7340, width: 280, height: 20 }
+      ];
+      const pits = [
+        { start: 2080, width: 170, depth: 18 },
+        { start: 4420, width: 210, depth: 20 },
+        { start: 6760, width: 190, depth: 16 },
+        { start: 9180, width: 180, depth: 18 }
+      ];
+
+      for (let i = 0; i < TRACK_POINTS; i++) {
+        const x = i * SEGMENT;
+        let y = 0;
+        y += Math.sin(i * 0.17) * 2;
+        y += Math.sin(i * 0.041) * 4;
+
+        for (const r of ramps) {
+          if (x >= r.start && x <= r.start + r.width) {
+            const t = (x - r.start) / r.width;
+            y -= Math.sin(t * Math.PI) * r.height;
+          }
+        }
+
+        for (const rr of rollers) {
+          if (x >= rr.start && x <= rr.start + rr.width) {
+            const t = (x - rr.start) / rr.width;
+            y -= Math.sin(t * Math.PI * rr.waves) * rr.height;
+          }
+        }
+
+        for (const p of plateaus) {
+          if (x >= p.start && x <= p.start + p.width) {
+            const edge = Math.min(1, Math.min((x - p.start) / 60, (p.start + p.width - x) / 60));
+            y -= p.height * Math.max(0, edge);
+          }
+        }
+
+        for (const pit of pits) {
+          if (x >= pit.start && x <= pit.start + pit.width) {
+            const t = (x - pit.start) / pit.width;
+            y += Math.sin(t * Math.PI) * pit.depth;
+          }
+        }
+
+        heights[i] = y;
+      }
+
+      state.trackFeatures = { ramps, rollers, plateaus, pits };
+      return heights;
+    }
+
+    const track = makeTrack();
+
+    function trackY(x) {
+      const i = Math.max(0, Math.min(TRACK_POINTS - 2, Math.floor(x / SEGMENT)));
+      const t = (x - i * SEGMENT) / SEGMENT;
+      return BASE_Y + track[i] * (1 - t) + track[i + 1] * t;
+    }
+
+    function trackSlope(x) {
+      const y1 = trackY(x - 2);
+      const y2 = trackY(x + 2);
+      return Math.atan2(y2 - y1, 4);
+    }
+
+    function resetGame() {
+      state.elapsed = 0;
+      gameStarted = false;
+      finished = false;
+      finishTime = 0;
+      cameraX = 0;
+      state.dust = [];
+      state.landingBursts = [];
+      state.coolants = makeCoolants();
+      state.rider = {
+        x: 80,
+        y: trackY(80),
+        vx: 0,
+        vy: 0,
+        angle: 0,
+        angularVel: 0,
+        onGround: true,
+        crashed: false,
+        crashTimer: 0,
+        heat: 0,
+        boosting: false,
+        lapDone: false,
+        airborneBoostReady: false,
+        justLaunchedTimer: 0,
+        jumpsRemaining: 3,
+        jumpPressedLastFrame: false,
+        airtime: 0,
+        jumpStartY: trackY(80),
+        peakHeight: 0,
+        lastLandingText: '',
+        lastLandingTimer: 0,
+        crashSpin: 0,
+        crashVisualTimer: 0,
+        crashPose: 0,
+        rivalPressure: 0
+      };
+      state.rivals = [
+        makeRival(350, '#2476ff'),
+        makeRival(650, '#e94f37'),
+        makeRival(980, '#34c759')
+      ];
+    }
+
+    function makeCoolants() {
+      const specs = [
+        { x: 640, h: 40 },
+        { x: 1180, h: 72 },
+        { x: 1260, h: 122 },
+        { x: 1850, h: 54 },
+        { x: 2470, h: 96 },
+        { x: 2550, h: 146 },
+        { x: 3380, h: 58 },
+        { x: 4120, h: 88 },
+        { x: 4200, h: 138 },
+        { x: 5010, h: 70 },
+        { x: 5670, h: 105 },
+        { x: 5750, h: 155 },
+        { x: 6440, h: 62 },
+        { x: 6520, h: 124 },
+        { x: 7210, h: 76 },
+        { x: 7300, h: 148 },
+        { x: 8040, h: 68 },
+        { x: 8470, h: 98 },
+        { x: 8560, h: 152 },
+        { x: 9230, h: 82 },
+        { x: 9580, h: 118 }
+      ];
+      return specs.map((s, i) => ({
+        x: s.x,
+        height: s.h,
+        yOffset: 16 + (i % 3) * 6,
+        radius: 16,
+        value: 26 + (i % 4) * 6,
+        bob: Math.random() * Math.PI * 2,
+        taken: false
+      }));
+    }
+
+    function makeRival(x, color) {
+      return {
+        x,
+        y: trackY(x),
+        vx: 150 + Math.random() * 35,
+        vy: 0,
+        angle: 0,
+        onGround: true,
+        color,
+        seed: Math.random() * 1000,
+        aggression: 0.9 + Math.random() * 0.3,
+        jumpsRemaining: 2 + Math.floor(Math.random() * 2),
+        crashTimer: 0,
+        crashed: false,
+        targetOffset: (Math.random() - 0.5) * 18,
+        rivalBias: Math.random() * 0.3
+      };
+    }
+
+    function createAudioSystem() {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      const ctxAudio = new AudioCtx();
+      const master = ctxAudio.createGain();
+      master.gain.value = 0.16;
+      master.connect(ctxAudio.destination);
+
+      const engineGain = ctxAudio.createGain();
+      engineGain.gain.value = 0;
+      engineGain.connect(master);
+
+      const engineOsc = ctxAudio.createOscillator();
+      engineOsc.type = 'sawtooth';
+      engineOsc.frequency.value = 80;
+      engineOsc.connect(engineGain);
+      engineOsc.start();
+
+      const engineBuzz = ctxAudio.createOscillator();
+      engineBuzz.type = 'square';
+      engineBuzz.frequency.value = 40;
+      const engineBuzzGain = ctxAudio.createGain();
+      engineBuzzGain.gain.value = 0;
+      engineBuzz.connect(engineBuzzGain);
+      engineBuzzGain.connect(master);
+      engineBuzz.start();
+
+      const musicBus = ctxAudio.createGain();
+      musicBus.gain.value = 0.10;
+      musicBus.connect(master);
+
+      const noiseBuffer = ctxAudio.createBuffer(1, ctxAudio.sampleRate * 0.3, ctxAudio.sampleRate);
+      const noiseData = noiseBuffer.getChannelData(0);
+      for (let i = 0; i < noiseData.length; i++) noiseData[i] = Math.random() * 2 - 1;
+
+      const music = {
+        step: 0,
+        nextNoteTime: 0,
+        tempo: 168,
+        melody: [76, 79, 83, 79, 74, 76, 79, 71, 72, 76, 79, 76, 71, 74, 76, 67],
+        bass: [40, 40, 43, 43, 36, 36, 38, 38, 41, 41, 43, 43, 35, 35, 38, 38],
+        drums: [1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1]
+      };
+
+      function midiToFreq(midi) {
+        return 440 * Math.pow(2, (midi - 69) / 12);
+      }
+
+      function playTone(freq, start, duration, type, gainValue) {
+        const osc = ctxAudio.createOscillator();
+        const gain = ctxAudio.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, start);
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(gainValue, start + 0.005);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+        osc.connect(gain);
+        gain.connect(musicBus);
+        osc.start(start);
+        osc.stop(start + duration + 0.02);
+      }
+
+      function playNoise(start, duration, gainValue) {
+        const src = ctxAudio.createBufferSource();
+        src.buffer = noiseBuffer;
+        const filter = ctxAudio.createBiquadFilter();
+        filter.type = 'highpass';
+        filter.frequency.value = 1200;
+        const gain = ctxAudio.createGain();
+        gain.gain.setValueAtTime(gainValue, start);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+        src.connect(filter);
+        filter.connect(gain);
+        gain.connect(musicBus);
+        src.start(start);
+        src.stop(start + duration);
+      }
+
+      function scheduleMusic() {
+        if (state.muted) return;
+        while (music.nextNoteTime < ctxAudio.currentTime + 0.18) {
+          const beat = 60 / music.tempo / 2;
+          const idx = music.step % music.melody.length;
+          playTone(midiToFreq(music.melody[idx]), music.nextNoteTime, beat * 0.9, 'square', 0.055);
+          playTone(midiToFreq(music.bass[idx]), music.nextNoteTime, beat * 0.95, 'triangle', 0.045);
+          if (music.drums[idx]) playNoise(music.nextNoteTime, beat * 0.08, 0.03);
+          if (idx % 4 === 2) playNoise(music.nextNoteTime + beat * 0.5, beat * 0.05, 0.02);
+          music.nextNoteTime += beat;
+          music.step += 1;
+        }
+      }
+
+      return {
+        ctx: ctxAudio,
+        master,
+        engineOsc,
+        engineGain,
+        engineBuzz,
+        engineBuzzGain,
+        music,
+        scheduleMusic,
+        unlock() {
+          if (ctxAudio.state === 'suspended') ctxAudio.resume();
+          music.nextNoteTime = Math.max(ctxAudio.currentTime + 0.05, music.nextNoteTime || 0);
+        },
+        setMuted(muted) {
+          master.gain.setTargetAtTime(muted ? 0.0001 : 0.16, ctxAudio.currentTime, 0.03);
+        },
+        updateEngine(rider, dt) {
+          const speedRatio = rider ? rider.vx / 360 : 0;
+          const targetFreq = 72 + speedRatio * 140 + (rider && rider.boosting ? 18 : 0);
+          const buzzFreq = 28 + speedRatio * 65;
+          const targetGain = rider && !rider.crashed ? 0.02 + speedRatio * 0.11 + (rider.boosting ? 0.02 : 0) : 0.008;
+          engineOsc.frequency.setTargetAtTime(targetFreq, ctxAudio.currentTime, 0.03);
+          engineBuzz.frequency.setTargetAtTime(buzzFreq, ctxAudio.currentTime, 0.03);
+          engineGain.gain.setTargetAtTime(state.muted ? 0.0001 : targetGain, ctxAudio.currentTime, 0.04);
+          engineBuzzGain.gain.setTargetAtTime(state.muted ? 0.0001 : targetGain * 0.42, ctxAudio.currentTime, 0.04);
+          scheduleMusic();
+        }
+      };
+    }
+
+    function ensureAudio() {
+      if (!state.audio) state.audio = createAudioSystem();
+      if (state.audio && !audioUnlocked) {
+        state.audio.unlock();
+        audioUnlocked = true;
+      }
+    }
+
+    resetGame();
+
+    window.addEventListener('keydown', (e) => {
+      if (!audioUnlocked) ensureAudio();
+      keys.add(e.code);
+      if (e.code === 'KeyM') {
+        state.muted = !state.muted;
+        if (state.audio) state.audio.setMuted(state.muted);
+      }
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+      if (e.code === 'Enter' && (!gameStarted || finished)) {
+        if (finished) resetGame();
+        gameStarted = true;
+      }
+    });
+
+    window.addEventListener('keyup', (e) => keys.delete(e.code));
+
+    window.addEventListener('pointerdown', () => {
+      if (!audioUnlocked) ensureAudio();
+    }, { once: true });
+
+    window.addEventListener('gamepadconnected', (e) => {
+      if (!audioUnlocked) ensureAudio();
+      connectedPad = e.gamepad.index;
+      padStatus.textContent = `${e.gamepad.id} 接続`;
+      padStatus.className = 'status ok';
+    });
+
+    window.addEventListener('gamepaddisconnected', () => {
+      connectedPad = null;
+      padStatus.textContent = 'Joypad未検出';
+      padStatus.className = 'status bad';
+    });
+
+    function getInput() {
+      const hasPressedPadButton = (gp) => gp && gp.buttons && gp.buttons.some(btn => btn.pressed || (btn.value || 0) > 0.2);
+      let accelerate = keys.has('KeyZ') || keys.has('ArrowUp');
+      let brake = keys.has('KeyX') || keys.has('ArrowDown');
+      let jump = keys.has('Space');
+      let lean = 0;
+      if (keys.has('ArrowLeft')) lean -= 1;
+      if (keys.has('ArrowRight')) lean += 1;
+      let start = keys.has('Enter');
+
+      const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+      const gp = connectedPad != null ? pads[connectedPad] : Array.from(pads).find(Boolean);
+      if (!audioUnlocked && hasPressedPadButton(gp)) ensureAudio();
+      if (gp) {
+        connectedPad = gp.index;
+        padStatus.textContent = `${gp.id} 接続`;
+        padStatus.className = 'status ok';
+        const axisX = gp.axes[0] || 0;
+        const dpadLeft = gp.buttons[14]?.pressed;
+        const dpadRight = gp.buttons[15]?.pressed;
+        const jumpButton = gp.buttons[0]?.pressed;
+        const accelButton = gp.buttons[2]?.pressed || gp.buttons[5]?.pressed || (gp.buttons[7]?.value || 0) > 0.3;
+        const brakeButton = gp.buttons[1]?.pressed || (gp.buttons[6]?.value || 0) > 0.3;
+        const s = gp.buttons[9]?.pressed;
+
+        accelerate = accelerate || accelButton;
+        brake = brake || brakeButton;
+        jump = jump || jumpButton;
+        start = start || s;
+        if (Math.abs(axisX) > 0.18) lean += axisX;
+        if (dpadLeft) lean -= 1;
+        if (dpadRight) lean += 1;
+      }
+
+      return {
+        accelerate,
+        brake,
+        jump,
+        lean: Math.max(-1, Math.min(1, lean)),
+        start
+      };
+    }
+
+    function spawnDust(x, y, strength = 1) {
+      for (let i = 0; i < 2 + Math.floor(strength * 2); i++) {
+        state.dust.push({
+          x,
+          y,
+          vx: -20 - Math.random() * 40,
+          vy: -20 - Math.random() * 10,
+          life: 0.4 + Math.random() * 0.4,
+          maxLife: 0.8
+        });
+      }
+    }
+
+    function spawnLandingBurst(x, y, text, strength = 1) {
+      state.landingBursts.push({
+        x,
+        y,
+        text,
+        life: 0.9,
+        maxLife: 0.9,
+        vy: -28 - strength * 10
+      });
+      for (let i = 0; i < 8 + Math.floor(strength * 3); i++) {
+        state.dust.push({
+          x,
+          y,
+          vx: (Math.random() - 0.5) * (70 + strength * 25),
+          vy: -20 - Math.random() * (40 + strength * 15),
+          life: 0.35 + Math.random() * 0.35,
+          maxLife: 0.7
+        });
+      }
+    }
+
+    function evaluateLandingBonus(r, slope, impact) {
+      const height = r.peakHeight;
+      const angleDiff = Math.abs(normalizeAngle(r.angle - slope));
+      if (height < 90 || impact > 320 || angleDiff > 0.42) return 0;
+      if (height >= 180 && angleDiff < 0.16 && impact < 220) return 30;
+      if (height >= 130 && angleDiff < 0.24 && impact < 260) return 20;
+      return 12;
+    }
+
+    function updateRider(dt, input) {
+      const r = state.rider;
+
+      if (!gameStarted) {
+        if (input.start) gameStarted = true;
+        return;
+      }
+      if (finished) return;
+
+      state.elapsed += dt;
+
+      const jumpJustPressed = input.jump && !r.jumpPressedLastFrame;
+      r.jumpPressedLastFrame = input.jump;
+      if (r.lastLandingTimer > 0) r.lastLandingTimer -= dt;
+
+      const nearestRivalGap = Math.min(...state.rivals.map(rv => Math.abs(rv.x - r.x)));
+      r.rivalPressure = nearestRivalGap < 180 ? 1 : 0;
+
+      if (r.crashed) {
+        r.crashTimer -= dt;
+        r.crashVisualTimer += dt;
+        r.vx = 0;
+        r.vy = 0;
+        r.angularVel = 0;
+        r.crashSpin += 8.5 * dt;
+        r.crashPose = Math.sin(r.crashVisualTimer * 22) * 0.55;
+        r.angle += (trackSlope(r.x) + r.crashPose - r.angle) * 0.18;
+        r.y = trackY(r.x) - Math.abs(Math.sin(r.crashVisualTimer * 18)) * 8;
+        if (r.crashTimer <= 0) {
+          r.crashed = false;
+          r.angle = trackSlope(r.x);
+          r.angularVel = 0;
+          r.y = trackY(r.x);
+          r.vy = 0;
+          r.vx = 0;
+          r.airborneBoostReady = false;
+          r.justLaunchedTimer = 0;
+          r.jumpsRemaining = 3;
+          r.airtime = 0;
+          r.jumpStartY = r.y;
+          r.peakHeight = 0;
+          r.crashSpin = 0;
+          r.crashVisualTimer = 0;
+          r.crashPose = 0;
+        }
+      } else {
+        const accel = input.accelerate ? 205 : 0;
+        const brake = input.brake ? 230 : 0;
+        const drag = r.onGround ? 14 : 1.8;
+
+        if (input.accelerate && r.heat < 100) {
+          r.vx += accel * dt;
+          r.heat += 24 * dt;
+          r.boosting = true;
+        } else {
+          r.boosting = false;
+          r.heat -= 20 * dt;
+        }
+        if (input.brake) r.vx -= brake * dt;
+
+        if (r.heat >= 100) {
+          r.heat = 100;
+          r.vx -= 90 * dt;
+        }
+        r.heat = Math.max(0, r.heat);
+
+        r.vx -= drag * dt;
+        r.vx = Math.max(0, Math.min(360, r.vx));
+
+        r.angularVel += input.lean * 8.2 * dt;
+        r.angle += input.lean * 1.9 * dt;
+
+        if (jumpJustPressed && r.jumpsRemaining > 0) {
+          const jumpIndex = 4 - r.jumpsRemaining;
+          const jumpPower = [270, 245, 220][jumpIndex] || 205;
+          r.vy = Math.min(r.vy, 0);
+          r.vy -= jumpPower;
+          if (r.onGround) {
+            r.jumpStartY = trackY(r.x);
+            r.peakHeight = 0;
+            r.airtime = 0;
+          }
+          r.onGround = false;
+          r.airborneBoostReady = false;
+          r.justLaunchedTimer = 0;
+          r.jumpsRemaining -= 1;
+          spawnDust(r.x - 6, r.y + 10, 1.4 + jumpIndex * 0.25);
+        }
+      }
+
+      const prevGrounded = r.onGround;
+      const slopeBefore = trackSlope(r.x);
+      const launchAssist = Math.max(0, -slopeBefore);
+
+      r.vy += 360 * dt;
+      r.x += r.vx * dt;
+      r.y += r.vy * dt;
+      r.angle += r.angularVel * dt;
+      r.angularVel *= r.onGround ? 0.72 : 0.985;
+
+      const groundY = trackY(r.x);
+      const slope = trackSlope(r.x);
+
+      if (prevGrounded && r.y < groundY - 4) {
+        r.onGround = false;
+        r.airborneBoostReady = true;
+        r.justLaunchedTimer = 0.16;
+        r.jumpStartY = trackY(r.x);
+        r.peakHeight = 0;
+        r.airtime = 0;
+        const jumpImpulse = Math.max(0, (r.vx - 120)) * (0.24 + launchAssist * 0.85);
+        r.vy -= jumpImpulse;
+      }
+
+      if (!r.onGround) {
+        r.airtime += dt;
+        r.peakHeight = Math.max(r.peakHeight, Math.max(0, r.jumpStartY - r.y));
+      }
+
+      if (!r.onGround && r.justLaunchedTimer > 0) {
+        r.justLaunchedTimer -= dt;
+        if (input.accelerate && r.airborneBoostReady) {
+          r.vy -= 220 * dt;
+        }
+      }
+
+      if (r.y >= groundY) {
+        const impact = Math.abs(r.vy);
+        r.y = groundY;
+        r.onGround = true;
+        r.airborneBoostReady = false;
+        r.justLaunchedTimer = 0;
+        r.vy = 0;
+        r.jumpsRemaining = 3;
+
+        const diff = normalizeAngle(r.angle - slope);
+        if (Math.abs(diff) > 1.08 || impact > 360) {
+          crashRider();
+        } else {
+          r.angle += (slope - r.angle) * 0.22;
+          const landingBonus = evaluateLandingBonus(r, slope, impact);
+          if (landingBonus > 0) {
+            r.heat = Math.max(0, r.heat - landingBonus);
+            r.lastLandingText = `SMOOTH LANDING -${landingBonus}`;
+            r.lastLandingTimer = 0.95;
+            spawnLandingBurst(r.x, r.y - 18, r.lastLandingText, landingBonus / 12);
+          }
+          if (impact > 60 || r.vx > 60) {
+            spawnDust(r.x - 8, r.y + 12, Math.min(2.5, impact / 90));
+          }
+          r.airtime = 0;
+          r.peakHeight = 0;
+          r.jumpStartY = r.y;
+        }
+      } else {
+        r.onGround = false;
+      }
+
+      updateCoolantPickups(dt);
+
+      if (r.x >= TRACK_LENGTH && !finished) {
+        finished = true;
+        finishTime = state.elapsed;
+        if (!bestTime || finishTime < bestTime) {
+          bestTime = finishTime;
+          localStorage.setItem('excite_clone_best', String(bestTime));
+        }
+      }
+
+      cameraX = Math.max(0, Math.min(TRACK_LENGTH - W * 0.55, r.x - 180));
+    }
+
+    function updateCoolantPickups(dt) {
+      const r = state.rider;
+      for (const c of state.coolants) {
+        if (c.taken) continue;
+        c.bob += dt * 3.2;
+        const cy = trackY(c.x) - c.height - Math.sin(c.bob) * c.yOffset;
+        const dx = r.x - c.x;
+        const dy = (r.y - 22) - cy;
+        const rr = c.radius + 30;
+        if (dx * dx + dy * dy < rr * rr) {
+          c.taken = true;
+          r.heat = Math.max(0, r.heat - c.value);
+          for (let i = 0; i < 10; i++) {
+            state.dust.push({
+              x: c.x,
+              y: cy,
+              vx: (Math.random() - 0.5) * 90,
+              vy: -40 - Math.random() * 70,
+              life: 0.45 + Math.random() * 0.35,
+              maxLife: 0.8
+            });
+          }
+        }
+      }
+    }
+
+    function crashRider() {
+      const r = state.rider;
+      r.crashed = true;
+      r.crashTimer = 1.0;
+      r.vx = 0;
+      r.vy = 0;
+      r.angularVel = 0;
+      r.airborneBoostReady = false;
+      r.justLaunchedTimer = 0;
+      r.crashSpin = (Math.random() - 0.5) * 0.7;
+      r.crashVisualTimer = 0;
+      r.crashPose = 0;
+      spawnDust(r.x, r.y, 3);
+      spawnLandingBurst(r.x, r.y - 10, 'WIPEOUT', 1.4);
+    }
+
+    function updateRivals(dt) {
+      if (!gameStarted || finished) return;
+      const player = state.rider;
+      for (const b of state.rivals) {
+        const slope = trackSlope(b.x);
+        const gapToPlayer = player.x - b.x;
+        const catchup = gapToPlayer > 0 ? Math.min(55, gapToPlayer * 0.07) : Math.max(-20, gapToPlayer * 0.03);
+        const pressureBonus = Math.abs(gapToPlayer) < 220 ? 20 : 0;
+        const base = 205 + Math.sin(state.elapsed * (0.9 + b.rivalBias) + b.seed) * 18 + catchup + pressureBonus;
+
+        if (b.crashed) {
+          b.crashTimer -= dt;
+          b.vx = Math.max(0, b.vx - 180 * dt);
+          b.angle += 4.5 * dt;
+          b.y = trackY(b.x) - Math.abs(Math.sin(b.crashTimer * 18)) * 6;
+          if (b.crashTimer <= 0) {
+            b.crashed = false;
+            b.angle = trackSlope(b.x);
+            b.vy = 0;
+            b.jumpsRemaining = 2 + Math.floor(b.aggression * 1.2);
+          }
+          continue;
+        }
+
+        b.vx += (base - b.vx) * 0.65 * dt;
+        b.vx = Math.max(155, Math.min(315 + b.aggression * 20, b.vx));
+
+        const localSlope = trackSlope(b.x + 16);
+        const steepness = Math.abs(localSlope);
+        if (b.onGround && localSlope < -0.12 && b.vx > 205 && b.jumpsRemaining > 0) {
+          b.vy -= 170 + b.aggression * 18;
+          b.onGround = false;
+          b.jumpsRemaining -= 1;
+        }
+        if (!b.onGround && b.y < trackY(b.x) - 30 && b.jumpsRemaining > 0 && steepness < 0.16 && gapToPlayer > -120) {
+          b.vy -= 95 * dt * 60;
+          b.jumpsRemaining -= 1;
+        }
+
+        b.vy += 420 * dt;
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        b.angle += ((slope + Math.sin(state.elapsed * 3 + b.seed) * 0.04) - b.angle) * 0.22;
+
+        const gy = trackY(b.x);
+        const landingSlope = trackSlope(b.x);
+        if (b.y >= gy) {
+          const impact = Math.abs(b.vy);
+          b.y = gy;
+          b.vy = 0;
+          b.onGround = true;
+          b.angle += (landingSlope - b.angle) * 0.3;
+          b.jumpsRemaining = 2 + Math.floor(b.aggression * 1.2);
+          if (impact > 260 && Math.abs(normalizeAngle(b.angle - landingSlope)) > 0.72) {
+            b.crashed = true;
+            b.crashTimer = 0.75;
+            spawnDust(b.x, gy, 2.2);
+          } else if (impact > 70 || b.vx > 180) {
+            spawnDust(b.x - 4, gy + 8, 1.0 + impact / 180);
+          }
+        } else {
+          b.onGround = false;
+        }
+
+        if (Math.abs(gapToPlayer) < 75) {
+          b.vx += Math.sign(gapToPlayer || 1) * 6 * dt;
+        }
+
+        if (b.x > TRACK_LENGTH + 400) b.x -= TRACK_LENGTH + 800;
+      }
+    }
+
+    function updateDust(dt) {
+      for (let i = state.dust.length - 1; i >= 0; i--) {
+        const p = state.dust[i];
+        p.life -= dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vx *= 0.98;
+        p.vy += 24 * dt;
+        if (p.life <= 0) state.dust.splice(i, 1);
+      }
+
+      for (let i = state.landingBursts.length - 1; i >= 0; i--) {
+        const b = state.landingBursts[i];
+        b.life -= dt;
+        b.y += b.vy * dt;
+        if (b.life <= 0) state.landingBursts.splice(i, 1);
+      }
+    }
+
+    function normalizeAngle(a) {
+      while (a > Math.PI) a -= Math.PI * 2;
+      while (a < -Math.PI) a += Math.PI * 2;
+      return a;
+    }
+
+    function drawSky() {
+      const grad = ctx.createLinearGradient(0, 0, 0, H);
+      grad.addColorStop(0, '#7fd4ff');
+      grad.addColorStop(1, '#cceeff');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      for (let i = 0; i < 6; i++) {
+        const x = (i * 210 - (cameraX * 0.2) % 1200 + 1200) % 1200 - 80;
+        const y = 60 + (i % 3) * 28;
+        cloud(x, y, 1 + (i % 2) * 0.15);
+      }
+    }
+
+    function cloud(x, y, s) {
+      ctx.beginPath();
+      ctx.arc(x, y, 18 * s, 0, Math.PI * 2);
+      ctx.arc(x + 22 * s, y - 8 * s, 22 * s, 0, Math.PI * 2);
+      ctx.arc(x + 48 * s, y, 18 * s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    function drawBackground() {
+      ctx.fillStyle = '#74b25c';
+      for (let i = 0; i < 10; i++) {
+        const x = i * 140 - (cameraX * 0.45) % 140;
+        ctx.beginPath();
+        ctx.moveTo(x, 310);
+        ctx.lineTo(x + 70, 220 + (i % 3) * 20);
+        ctx.lineTo(x + 140, 310);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = '#d9d16e';
+      ctx.fillRect(0, 330, W, 30);
+
+      for (let i = 0; i < 20; i++) {
+        const x = i * 80 - (cameraX * 0.7) % 80;
+        drawSign(x, 312 + (i % 2) * 6);
+      }
+    }
+
+    function drawSign(x, y) {
+      ctx.fillStyle = '#f7f7f7';
+      ctx.fillRect(x, y, 18, 8);
+      ctx.fillStyle = '#444';
+      ctx.fillRect(x + 6, y + 8, 4, 20);
+    }
+
+    function drawTrack() {
+      ctx.beginPath();
+      ctx.moveTo(-20, H);
+      for (let sx = 0; sx <= W + 20; sx += 4) {
+        const worldX = cameraX + sx;
+        ctx.lineTo(sx, trackY(worldX));
+      }
+      ctx.lineTo(W + 20, H);
+      ctx.closePath();
+      ctx.fillStyle = '#a36a36';
+      ctx.fill();
+
+      ctx.beginPath();
+      for (let sx = 0; sx <= W + 20; sx += 4) {
+        const worldX = cameraX + sx;
+        ctx.lineTo(sx, trackY(worldX));
+      }
+      ctx.lineWidth = 12;
+      ctx.strokeStyle = '#d9a066';
+      ctx.stroke();
+
+      ctx.beginPath();
+      for (let sx = 0; sx <= W + 20; sx += 18) {
+        const worldX = cameraX + sx;
+        const y = trackY(worldX);
+        if (sx === 0) ctx.moveTo(sx, y - 3);
+        else ctx.lineTo(sx, y - 3 + Math.sin(worldX * 0.03) * 1.5);
+      }
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+      ctx.stroke();
+
+      if (state.trackFeatures) {
+        ctx.save();
+        for (const rr of state.trackFeatures.rollers) {
+          const sx = rr.start - cameraX;
+          if (sx < -rr.width || sx > W + rr.width) continue;
+          ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+          for (let i = 0; i < rr.waves; i++) {
+            ctx.beginPath();
+            const startX = sx + (rr.width / rr.waves) * i;
+            const endX = startX + rr.width / rr.waves;
+            for (let x = startX; x <= endX; x += 8) {
+              const wx = x + cameraX;
+              const py = trackY(wx) - 14;
+              if (x === startX) ctx.moveTo(x, py);
+              else ctx.lineTo(x, py);
+            }
+            ctx.stroke();
+          }
+        }
+
+        for (const p of state.trackFeatures.pits) {
+          const sx = p.start - cameraX;
+          if (sx < -p.width || sx > W + p.width) continue;
+          ctx.fillStyle = 'rgba(90, 50, 20, 0.18)';
+          ctx.fillRect(sx, trackY(p.start + p.width * 0.5), p.width, 28);
+        }
+        ctx.restore();
+      }
+
+      const finishX = TRACK_LENGTH - cameraX;
+      if (finishX > -40 && finishX < W + 40) {
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(finishX - 6, trackY(TRACK_LENGTH) - 120, 12, 120);
+        for (let i = 0; i < 8; i++) {
+          for (let j = 0; j < 6; j++) {
+            ctx.fillStyle = (i + j) % 2 === 0 ? '#111' : '#fff';
+            ctx.fillRect(finishX + i * 10, trackY(TRACK_LENGTH) - 120 + j * 10, 10, 10);
+          }
+        }
+      }
+    }
+
+    function drawDust() {
+      for (const p of state.dust) {
+        const alpha = Math.max(0, p.life / p.maxLife);
+        ctx.fillStyle = `rgba(236, 209, 160, ${alpha * 0.7})`;
+        ctx.beginPath();
+        ctx.arc(p.x - cameraX, p.y, 6 * alpha + 1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function drawLandingBursts() {
+      for (const b of state.landingBursts) {
+        const alpha = Math.max(0, b.life / b.maxLife);
+        ctx.fillStyle = `rgba(160, 255, 210, ${alpha})`;
+        ctx.font = 'bold 18px system-ui';
+        ctx.textAlign = 'center';
+        ctx.fillText(b.text, b.x - cameraX, b.y);
+      }
+      ctx.textAlign = 'left';
+    }
+
+    function drawCoolants() {
+      for (const c of state.coolants) {
+        if (c.taken) continue;
+        const x = c.x - cameraX;
+        if (x < -40 || x > W + 40) continue;
+        const y = trackY(c.x) - c.height - Math.sin(c.bob) * c.yOffset;
+
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.fillStyle = 'rgba(80, 240, 255, 0.18)';
+        ctx.beginPath();
+        ctx.arc(0, 0, c.radius + 10, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#62f0ff';
+        ctx.beginPath();
+        ctx.moveTo(0, -16);
+        ctx.lineTo(12, -4);
+        ctx.lineTo(6, -4);
+        ctx.lineTo(16, 14);
+        ctx.lineTo(-2, 4);
+        ctx.lineTo(4, 4);
+        ctx.lineTo(-8, -16);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = '#d8ffff';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.fillStyle = '#d8ffff';
+        ctx.font = 'bold 10px system-ui';
+        ctx.textAlign = 'center';
+        ctx.fillText('COOL', 0, -24);
+        ctx.restore();
+      }
+      ctx.textAlign = 'left';
+    }
+
+    function drawBikeEntity(ent, color, isPlayer = false) {
+      const x = ent.x - cameraX;
+      const y = ent.y;
+      ctx.save();
+      ctx.translate(x, y - 10);
+      const crashTilt = ent.crashed ? (ent.crashSpin || 0) + (ent.crashPose || 0) : 0;
+      ctx.rotate(ent.angle + crashTilt);
+
+      ctx.fillStyle = '#222';
+      ctx.beginPath();
+      ctx.arc(-18, 14, 11, 0, Math.PI * 2);
+      ctx.arc(18, 14, 11, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(-18, 14);
+      ctx.lineTo(-2, 0);
+      ctx.lineTo(12, 4);
+      ctx.lineTo(18, 14);
+      ctx.moveTo(-2, 0);
+      ctx.lineTo(4, -10);
+      ctx.lineTo(14, -10);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#111';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      if (ent.crashed) {
+        ctx.moveTo(-2, 0);
+        ctx.lineTo(-18, -2);
+        ctx.lineTo(-26, -10);
+        ctx.moveTo(4, -10);
+        ctx.lineTo(20, -4);
+        ctx.lineTo(26, 4);
+      } else {
+        ctx.moveTo(-2, 0);
+        ctx.lineTo(-8, -14);
+        ctx.lineTo(-14, -22);
+        ctx.moveTo(4, -10);
+        ctx.lineTo(16, -18);
+      }
+      ctx.stroke();
+
+      ctx.fillStyle = ent.crashed ? '#ff7b7b' : '#ffd9b3';
+      ctx.beginPath();
+      ctx.arc(ent.crashed ? -6 : -14, ent.crashed ? -18 : -28, 7, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = isPlayer ? '#ffef99' : '#ddd';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      if (ent.crashed) {
+        ctx.moveTo(-10, -14);
+        ctx.lineTo(0, -2);
+        ctx.lineTo(12, 10);
+      } else {
+        ctx.moveTo(-9, -22);
+        ctx.lineTo(2, -8);
+        ctx.lineTo(9, -2);
+      }
+      ctx.stroke();
+
+      if (isPlayer && state.rider.boosting && !state.rider.crashed) {
+        ctx.fillStyle = 'rgba(255,220,90,0.85)';
+        ctx.beginPath();
+        ctx.moveTo(-30, 8);
+        ctx.lineTo(-48 - Math.random() * 10, 4 - Math.random() * 4);
+        ctx.lineTo(-30, 14);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    function drawHUD() {
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(16, 16, 280, 154);
+      ctx.fillRect(W - 220, 16, 204, 128);
+
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 20px system-ui';
+      ctx.fillText(`TIME ${state.elapsed.toFixed(2)}s`, 28, 44);
+      ctx.fillText(`BEST ${bestTime ? bestTime.toFixed(2) + 's' : '--'}`, 28, 72);
+      ctx.fillText(`DIST ${Math.min(100, (state.rider.x / TRACK_LENGTH) * 100).toFixed(1)}%`, 28, 100);
+      const leadGap = state.rivals.length ? Math.min(...state.rivals.map(rv => Math.abs(rv.x - state.rider.x))).toFixed(0) : '--';
+      ctx.font = 'bold 16px system-ui';
+      ctx.fillText(`RIVAL ${leadGap}px`, 28, 128);
+
+      ctx.fillStyle = '#fff';
+      ctx.fillText('SPEED', W - 206, 40);
+      drawBar(W - 206, 50, 170, 14, state.rider.vx / 360, '#ffcc00');
+      ctx.fillStyle = '#fff';
+      ctx.fillText('HEAT', W - 206, 86);
+      drawBar(W - 206, 96, 170, 14, state.rider.heat / 100, state.rider.heat > 0.75 ? '#ff4d4d' : '#66ff99');
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 16px system-ui';
+      ctx.fillText(`JUMP x${state.rider.jumpsRemaining}`, W - 206, 132);
+      if (state.rider.lastLandingTimer > 0) {
+        ctx.fillStyle = '#9dffd2';
+        ctx.font = 'bold 16px system-ui';
+        ctx.fillText(state.rider.lastLandingText, 28, 132);
+      }
+
+      if (!gameStarted) {
+        overlay('PRESS START / ENTER', 'JoypadまたはEnterで開始');
+      } else if (finished) {
+        overlay('FINISH!', `記録 ${finishTime.toFixed(2)} 秒 ${bestTime === finishTime ? '- NEW BEST' : ''}`);
+      } else if (state.rider.crashed) {
+        overlay('CRASH!', '1秒ペナルティで再開');
+      }
+    }
+
+    function drawBar(x, y, w, h, value, color) {
+      ctx.fillStyle = 'rgba(255,255,255,0.15)';
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = color;
+      ctx.fillRect(x, y, w * Math.max(0, Math.min(1, value)), h);
+      ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+      ctx.strokeRect(x, y, w, h);
+    }
+
+    function overlay(title, sub) {
+      ctx.fillStyle = 'rgba(0,0,0,0.48)';
+      ctx.fillRect(W * 0.19, H * 0.16, W * 0.62, H * 0.22);
+      ctx.fillStyle = '#fff';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 34px system-ui';
+      ctx.fillText(title, W / 2, H * 0.26);
+      ctx.font = '18px system-ui';
+      ctx.fillText(sub, W / 2, H * 0.32);
+      ctx.textAlign = 'left';
+    }
+
+    function render() {
+      drawSky();
+      drawBackground();
+      drawTrack();
+      drawCoolants();
+      drawDust();
+      drawLandingBursts();
+
+      const visible = [...state.rivals, state.rider].sort((a, b) => a.y - b.y);
+      for (const e of visible) {
+        if (e === state.rider) drawBikeEntity(e, '#ffcc00', true);
+        else drawBikeEntity(e, e.color, false);
+      }
+
+      drawHUD();
+    }
+
+    function runSelfTests() {
+      console.assert(Array.isArray(track), 'track should be an array');
+      console.assert(track.length === TRACK_POINTS, 'track length should match TRACK_POINTS');
+      console.assert(Number.isFinite(trackY(0)), 'trackY(0) should be finite');
+      console.assert(Number.isFinite(trackSlope(100)), 'trackSlope(100) should be finite');
+      console.assert(normalizeAngle(Math.PI * 3) <= Math.PI, 'normalizeAngle upper bound');
+      console.assert(normalizeAngle(-Math.PI * 3) >= -Math.PI, 'normalizeAngle lower bound');
+      const landingTestRider = { peakHeight: 200, angle: 0 };
+      console.assert(evaluateLandingBonus(landingTestRider, 0, 180) > 0, 'high clean landing should cool heat');
+      console.assert(evaluateLandingBonus({ peakHeight: 40, angle: 0 }, 0, 100) === 0, 'low landing should not cool heat');
+      console.assert(state.coolants.length > 0, 'coolants should exist');
+      console.assert(state.trackFeatures && state.trackFeatures.rollers.length > 0, 'track rollers should exist');
+      console.assert(state.trackFeatures && state.trackFeatures.pits.length > 0, 'track pits should exist');
+      const rival = makeRival(100, '#fff');
+      console.assert(rival.vx >= 150, 'rival base speed should be fast enough');
+      const testAudio = createAudioSystem();
+      if (testAudio) {
+        console.assert(typeof testAudio.updateEngine === 'function', 'audio system should expose engine updater');
+        console.assert(typeof testAudio.scheduleMusic === 'function', 'audio system should expose music scheduler');
+        testAudio.engineOsc.stop();
+        testAudio.engineBuzz.stop();
+        testAudio.ctx.close();
+      }
+    }
+
+    function loop(ts) {
+      const dt = Math.min(0.033, (ts - lastTime) / 1000 || 0.016);
+      lastTime = ts;
+      const input = getInput();
+
+      updateRider(dt, input);
+      updateRivals(dt);
+      updateDust(dt);
+      if (state.audio && audioUnlocked) state.audio.updateEngine(state.rider, dt);
+      render();
+      requestAnimationFrame(loop);
+    }
+
+    runSelfTests();
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
